@@ -1,27 +1,12 @@
 import type {
   AppServerNotification,
-  AppServerRequest,
-  ApprovalPolicy,
-  RpcId,
+  ReasoningEffort,
   SandboxMode,
+  ThreadResumeResult,
 } from "./app-server-client.js";
 
 /** High-level lifecycle state of a managed Codex subagent thread. */
-export type ManagedThreadStatus = "running" | "standby" | "needs_approval" | "closed";
-
-/** Pending server-initiated v2 approval captured from `codex app-server`. */
-export interface PendingApproval {
-  requestId: RpcId;
-  method: string;
-  turnId?: string;
-  itemId?: string;
-  kind?: string;
-  command?: string;
-  cwd?: string;
-  reason?: string;
-  grantRoot?: string;
-  receivedAt: string;
-}
+export type ManagedThreadStatus = "running" | "standby" | "closed";
 
 /** Compact summary of an observed `item/started` or `item/completed` event. */
 export interface ActivitySummary {
@@ -35,10 +20,11 @@ export interface ActivitySummary {
 /** In-memory state tracked per `threadId`. */
 export interface ManagedThread {
   threadId: string;
+  agent: string | null;
   cwd: string;
   model: string | null;
-  sandbox: SandboxMode;
-  approvalPolicy: ApprovalPolicy;
+  reasoningEffort: ReasoningEffort | null;
+  sandbox: SandboxMode | null;
   status: ManagedThreadStatus;
   activeTurnId: string | null;
   lastTurnId: string | null;
@@ -49,28 +35,29 @@ export interface ManagedThread {
   activeActivity: string | null;
   fileChanges: string[];
   recentItems: ActivitySummary[];
-  pendingApprovals: Map<string, PendingApproval>;
   settledTurnIds: Set<string>;
   createdAt: string;
   updatedAt: string;
 }
 
-/** Serializable status snapshot returned by `codex_status` and `codex_wait`. */
+/** Serializable status snapshot returned by `codex_read` and `codex_send`. */
 export interface ThreadSnapshot {
   threadId: string;
+  agent: string | null;
   status: ManagedThreadStatus;
   cwd: string;
   model: string | null;
-  sandbox: SandboxMode;
-  approvalPolicy: ApprovalPolicy;
+  reasoningEffort: ReasoningEffort | null;
+  sandbox: SandboxMode | null;
   activeTurnId: string | null;
   lastTurnId: string | null;
   lastTurnStatus: string | null;
   lastTurnError: string | null;
   activeActivity: string | null;
   latestAgentMessage: string | null;
+  messageTruncated?: boolean;
+  totalMessageChars?: number;
   fileChanges: string[];
-  pendingApprovals: PendingApproval[];
   recentItems: ActivitySummary[];
   updatedAt: string;
 }
@@ -79,8 +66,11 @@ export interface ThreadSnapshot {
 export interface TurnStartRollback {
   status: ManagedThreadStatus;
   activeTurnId: string | null;
+  reasoningEffort: ReasoningEffort | null;
   lastTurnStatus: string | null;
   lastTurnError: string | null;
+  latestAgentMessage: string | null;
+  streamingAgentBuffer: string;
   activeActivity: string | null;
   fileChanges: string[];
 }
@@ -90,7 +80,23 @@ interface TurnWaiter {
   timer: NodeJS.Timeout;
 }
 
-const MAX_RECENT_ITEMS = 20;
+const MAX_STORED_ITEMS = 20;
+const DEFAULT_SNAPSHOT_ITEMS = 8;
+const DEFAULT_MAX_MESSAGE_CHARS = 12_000;
+
+/** Maps `ThreadResumeResponse.sandbox` (SandboxPolicy object or string) into `SandboxMode | null`. */
+function parseResumedSandbox(raw: unknown): SandboxMode | null {
+  if (raw === "read-only" || raw === "workspace-write" || raw === "danger-full-access") {
+    return raw;
+  }
+  if (raw && typeof raw === "object" && typeof (raw as { type?: unknown }).type === "string") {
+    const t = (raw as { type: string }).type;
+    if (t === "readOnly" || t === "read-only") return "read-only";
+    if (t === "workspaceWrite" || t === "workspace-write") return "workspace-write";
+    if (t === "dangerFullAccess" || t === "danger-full-access") return "danger-full-access";
+  }
+  return null;
+}
 
 /**
  * Caches asynchronous `codex app-server` notifications in memory per `threadId`
@@ -102,22 +108,24 @@ export class ThreadStore {
 
   /**
    * Registers a newly created thread BEFORE `turn/start` is sent so no early
-   * notifications (`turn/started`, `item/*`, approvals, or fast `turn/completed`) are dropped.
+   * notifications (`turn/started`, `item/*`, or fast `turn/completed`) are dropped.
    */
   registerThread(params: {
     threadId: string;
+    agent: string | null;
     cwd: string;
     model: string | null;
+    reasoningEffort: ReasoningEffort | null;
     sandbox: SandboxMode;
-    approvalPolicy: ApprovalPolicy;
   }): ManagedThread {
     const now = new Date().toISOString();
     const thread: ManagedThread = {
       threadId: params.threadId,
+      agent: params.agent,
       cwd: params.cwd,
       model: params.model,
+      reasoningEffort: params.reasoningEffort,
       sandbox: params.sandbox,
-      approvalPolicy: params.approvalPolicy,
       status: "running",
       activeTurnId: null,
       lastTurnId: null,
@@ -128,7 +136,6 @@ export class ThreadStore {
       activeActivity: "Starting turn",
       fileChanges: [],
       recentItems: [],
-      pendingApprovals: new Map(),
       settledTurnIds: new Set(),
       createdAt: now,
       updatedAt: now,
@@ -137,25 +144,81 @@ export class ThreadStore {
     return thread;
   }
 
+  /** Re-hydrates a thread resumed from disk via `thread/resume` after a bridge restart. */
+  hydrateResumedThread(res: ThreadResumeResult): ManagedThread {
+    const existing = this.threads.get(res.thread.id);
+    if (existing) return existing;
+
+    const now = new Date().toISOString();
+    const turns = res.thread.turns ?? [];
+    const lastTurn = turns.length > 0 ? turns[turns.length - 1] : undefined;
+
+    let latestAgentMessage: string | null = null;
+    for (let t = turns.length - 1; t >= 0 && !latestAgentMessage; t--) {
+      const items = turns[t]?.items ?? [];
+      for (let i = items.length - 1; i >= 0; i--) {
+        const item = items[i];
+        if (item?.type === "agentMessage" && typeof item.text === "string") {
+          latestAgentMessage = item.text;
+          break;
+        }
+      }
+    }
+
+    const inProgress = lastTurn?.status === "inProgress";
+    const thread: ManagedThread = {
+      threadId: res.thread.id,
+      agent: null,
+      cwd: res.cwd ?? res.thread.cwd ?? "",
+      model: res.model ?? null,
+      reasoningEffort: null,
+      sandbox: parseResumedSandbox(res.sandbox),
+      status: inProgress ? "running" : "standby",
+      activeTurnId: inProgress ? (lastTurn?.id ?? null) : null,
+      lastTurnId: lastTurn?.id ?? null,
+      lastTurnStatus: lastTurn?.status ?? "completed",
+      lastTurnError: lastTurn?.error?.message ?? null,
+      latestAgentMessage,
+      streamingAgentBuffer: latestAgentMessage ?? "",
+      activeActivity: inProgress ? "Resumed in-progress turn" : null,
+      fileChanges: [],
+      recentItems: [],
+      settledTurnIds: new Set(
+        turns
+          .filter((t) => t.id && t.status !== "inProgress")
+          .map((t) => t.id as string),
+      ),
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.threads.set(thread.threadId, thread);
+    return thread;
+  }
+
   /**
    * Transitions a standby thread into `running` BEFORE calling `turn/start` so
-   * early streaming events are preserved instead of overwritten.
+   * early streaming events are preserved and stale prior-turn replies are cleared.
    */
-  prepareTurnStart(threadId: string): TurnStartRollback | undefined {
+  prepareTurnStart(threadId: string, effort?: ReasoningEffort): TurnStartRollback | undefined {
     const thread = this.threads.get(threadId);
     if (!thread) return undefined;
     const rollback: TurnStartRollback = {
       status: thread.status,
       activeTurnId: thread.activeTurnId,
+      reasoningEffort: thread.reasoningEffort,
       lastTurnStatus: thread.lastTurnStatus,
       lastTurnError: thread.lastTurnError,
+      latestAgentMessage: thread.latestAgentMessage,
+      streamingAgentBuffer: thread.streamingAgentBuffer,
       activeActivity: thread.activeActivity,
       fileChanges: [...thread.fileChanges],
     };
     thread.status = "running";
     thread.activeTurnId = null;
+    if (effort) thread.reasoningEffort = effort;
     thread.lastTurnStatus = "inProgress";
     thread.lastTurnError = null;
+    thread.latestAgentMessage = null;
     thread.streamingAgentBuffer = "";
     thread.fileChanges = [];
     thread.activeActivity = "Starting turn";
@@ -172,24 +235,24 @@ export class ThreadStore {
     if (!thread) return;
     thread.lastTurnId = turnId;
     if (thread.settledTurnIds.has(turnId)) {
-      // Turn already finished before the RPC response returned; do not revert to running.
       return;
     }
     thread.activeTurnId = turnId;
-    if (thread.status !== "needs_approval") {
-      thread.status = "running";
-    }
+    thread.status = "running";
     thread.updatedAt = new Date().toISOString();
   }
 
-  /** Restores prior standby state if `turn/start` rejects before starting a turn. */
+  /** Restores prior standby state (including previous message) if `turn/start` rejects. */
   rollbackTurnStart(threadId: string, rollback: TurnStartRollback | undefined): void {
     const thread = this.threads.get(threadId);
     if (!thread || !rollback) return;
     thread.status = rollback.status;
     thread.activeTurnId = rollback.activeTurnId;
+    thread.reasoningEffort = rollback.reasoningEffort;
     thread.lastTurnStatus = rollback.lastTurnStatus;
     thread.lastTurnError = rollback.lastTurnError;
+    thread.latestAgentMessage = rollback.latestAgentMessage;
+    thread.streamingAgentBuffer = rollback.streamingAgentBuffer;
     thread.activeActivity = rollback.activeActivity;
     thread.fileChanges = rollback.fileChanges;
     thread.updatedAt = new Date().toISOString();
@@ -207,36 +270,37 @@ export class ThreadStore {
       thread.status = "closed";
       thread.activeTurnId = null;
       thread.activeActivity = null;
-      this.wakeWaiters(threadId, this.toSnapshot(thread));
+      this.wakeWaiters(threadId, this.toSnapshot(thread, false));
       this.threads.delete(threadId);
     }
   }
 
-  /** Returns a serializable snapshot for one thread. */
-  getSnapshot(threadId: string): ThreadSnapshot | undefined {
+  /** Returns a serializable snapshot for one thread (truncating oversized messages unless `fullMessage=true`). */
+  getSnapshot(threadId: string, fullMessage = false): ThreadSnapshot | undefined {
     const thread = this.threads.get(threadId);
-    return thread ? this.toSnapshot(thread) : undefined;
+    return thread ? this.toSnapshot(thread, fullMessage) : undefined;
   }
 
-  /** Returns serializable snapshots for all currently tracked threads. */
+  /** Returns compact snapshots for all currently tracked threads. */
   listSnapshots(): ThreadSnapshot[] {
-    return Array.from(this.threads.values()).map((t) => this.toSnapshot(t));
+    return Array.from(this.threads.values()).map((t) => this.toSnapshot(t, false));
   }
 
   /**
-   * Resolves when the thread exits `running` (enters `standby`, `needs_approval`, or `closed`),
+   * Resolves when the thread exits `running` (enters `standby` or `closed`),
    * or when `timeoutMs` elapses.
    */
   waitForTurnSettlement(
     threadId: string,
     timeoutMs: number,
+    fullMessage = false,
   ): Promise<{ timedOut: boolean; snapshot: ThreadSnapshot }> {
     const thread = this.threads.get(threadId);
     if (!thread) {
       return Promise.reject(new Error(`Unknown thread_id: ${threadId}`));
     }
     if (thread.status !== "running") {
-      return Promise.resolve({ timedOut: false, snapshot: this.toSnapshot(thread) });
+      return Promise.resolve({ timedOut: false, snapshot: this.toSnapshot(thread, fullMessage) });
     }
 
     return new Promise((resolve) => {
@@ -244,17 +308,25 @@ export class ThreadStore {
       this.waiters.set(threadId, set);
 
       const waiter: TurnWaiter = {
-        resolve: (snapshot) => {
+        resolve: () => {
           clearTimeout(waiter.timer);
           set.delete(waiter);
-          resolve({ timedOut: false, snapshot });
+          const current = this.threads.get(threadId);
+          resolve({
+            timedOut: false,
+            snapshot: current
+              ? this.toSnapshot(current, fullMessage)
+              : this.toSnapshot(thread, fullMessage),
+          });
         },
         timer: setTimeout(() => {
           set.delete(waiter);
           const current = this.threads.get(threadId);
           resolve({
             timedOut: true,
-            snapshot: current ? this.toSnapshot(current) : this.toSnapshot(thread),
+            snapshot: current
+              ? this.toSnapshot(current, fullMessage)
+              : this.toSnapshot(thread, fullMessage),
           });
         }, timeoutMs),
       };
@@ -282,7 +354,7 @@ export class ThreadStore {
           thread.activeTurnId = turn.id;
           thread.lastTurnId = turn.id;
         }
-        thread.status = thread.pendingApprovals.size > 0 ? "needs_approval" : "running";
+        thread.status = "running";
         thread.lastTurnStatus = "inProgress";
         break;
       }
@@ -302,9 +374,8 @@ export class ThreadStore {
           thread.latestAgentMessage = thread.streamingAgentBuffer;
         }
         thread.activeActivity = null;
-        thread.pendingApprovals.clear();
         thread.status = "standby";
-        this.wakeWaiters(threadId, this.toSnapshot(thread));
+        this.wakeWaiters(threadId, this.toSnapshot(thread, false));
         break;
       }
 
@@ -331,78 +402,19 @@ export class ThreadStore {
     }
   }
 
-  /**
-   * Records a v2 server-initiated approval request and transitions the thread to `needs_approval`
-   * so any `codex_wait` caller wakes immediately instead of deadlocking.
-   *
-   * Returns `attached: false` if the thread is not tracked so the caller can safely decline
-   * instead of leaving `codex app-server` waiting indefinitely.
-   */
-  recordApprovalRequest(request: AppServerRequest): {
-    threadId: string | null;
-    attached: boolean;
-    approval: PendingApproval;
-  } {
-    const params = request.params ?? {};
-    const threadId = typeof params.threadId === "string" ? params.threadId : null;
-
-    const approval: PendingApproval = {
-      requestId: request.id,
-      method: request.method,
-      turnId: typeof params.turnId === "string" ? params.turnId : undefined,
-      itemId: typeof params.itemId === "string" ? params.itemId : undefined,
-      kind: typeof params.kind === "string" ? params.kind : undefined,
-      command: typeof params.command === "string" ? params.command : undefined,
-      cwd: typeof params.cwd === "string" ? params.cwd : undefined,
-      reason: typeof params.reason === "string" ? params.reason : undefined,
-      grantRoot: typeof params.grantRoot === "string" ? params.grantRoot : undefined,
-      receivedAt: new Date().toISOString(),
-    };
-
-    const thread = threadId ? this.threads.get(threadId) : undefined;
-    if (!thread) {
-      return { threadId, attached: false, approval };
-    }
-
-    thread.pendingApprovals.set(String(request.id), approval);
-    thread.status = "needs_approval";
-    thread.activeActivity = `Waiting for approval (${request.method})`;
-    thread.updatedAt = approval.receivedAt;
-    this.wakeWaiters(thread.threadId, this.toSnapshot(thread));
-    return { threadId: thread.threadId, attached: true, approval };
-  }
-
-  /** Removes a resolved approval and returns the thread to `running` if no approvals remain. */
-  resolveApproval(threadId: string, requestId: RpcId): PendingApproval | undefined {
-    const thread = this.threads.get(threadId);
-    if (!thread) return undefined;
-    const key = String(requestId);
-    const existing = thread.pendingApprovals.get(key);
-    if (!existing) return undefined;
-
-    thread.pendingApprovals.delete(key);
-    if (thread.pendingApprovals.size === 0 && thread.activeTurnId) {
-      thread.status = "running";
-      thread.activeActivity = "Resumed after approval";
-    }
-    thread.updatedAt = new Date().toISOString();
-    return existing;
-  }
-
   /** Marks all active threads as failed/standby if `codex app-server` crashes unexpectedly. */
   handleAppServerExit(code: number | null, signal: NodeJS.Signals | null): void {
     const errorMsg = `codex app-server exited unexpectedly (code=${code}, signal=${signal})`;
     const now = new Date().toISOString();
     for (const thread of this.threads.values()) {
-      if (thread.status === "running" || thread.status === "needs_approval") {
+      if (thread.status === "running") {
         thread.status = "standby";
         thread.activeTurnId = null;
         thread.lastTurnStatus = "failed";
         thread.lastTurnError = errorMsg;
         thread.activeActivity = null;
-        thread.pendingApprovals.clear();
         thread.updatedAt = now;
-        this.wakeWaiters(thread.threadId, this.toSnapshot(thread));
+        this.wakeWaiters(thread.threadId, this.toSnapshot(thread, false));
       }
     }
   }
@@ -424,11 +436,11 @@ export class ThreadStore {
         thread.latestAgentMessage = item.text;
         thread.streamingAgentBuffer = item.text;
       }
-      summary = item.text.slice(0, 140);
+      summary = item.text.slice(0, 160);
     } else if (type === "commandExecution") {
       const cmd = typeof item.command === "string" ? item.command : "(command)";
       const exit = typeof item.exitCode === "number" ? ` [exit ${item.exitCode}]` : "";
-      summary = `${cmd}${exit}`;
+      summary = `${cmd}${exit}`.slice(0, 160);
       thread.activeActivity = phase === "started" ? `Running command: ${cmd}` : null;
     } else if (type === "fileChange") {
       const changes = Array.isArray(item.changes) ? item.changes : [];
@@ -440,24 +452,24 @@ export class ThreadStore {
           thread.fileChanges.push(p);
         }
       }
-      summary = paths.length > 0 ? `Modified: ${paths.join(", ")}` : "File change";
+      summary = (paths.length > 0 ? `Modified: ${paths.join(", ")}` : "File change").slice(0, 160);
       thread.activeActivity = phase === "started" ? summary : null;
     } else if (type === "reasoning") {
       const summaries = Array.isArray(item.summary)
         ? item.summary.filter((s): s is string => typeof s === "string")
         : [];
-      summary = summaries.join(" ").slice(0, 140) || "Reasoning";
+      summary = summaries.join(" ").slice(0, 160) || "Reasoning";
       if (phase === "started") thread.activeActivity = summary;
     } else if (type === "plan" && typeof item.text === "string") {
-      summary = item.text.slice(0, 140);
+      summary = item.text.slice(0, 160);
       if (phase === "started") thread.activeActivity = "Updating plan";
     } else if (phase === "started") {
       thread.activeActivity = `Working (${type})`;
     }
 
     thread.recentItems.push({ itemId, type, phase, summary, timestamp });
-    if (thread.recentItems.length > MAX_RECENT_ITEMS) {
-      thread.recentItems.splice(0, thread.recentItems.length - MAX_RECENT_ITEMS);
+    if (thread.recentItems.length > MAX_STORED_ITEMS) {
+      thread.recentItems.splice(0, thread.recentItems.length - MAX_STORED_ITEMS);
     }
   }
 
@@ -469,23 +481,34 @@ export class ThreadStore {
     }
   }
 
-  private toSnapshot(thread: ManagedThread): ThreadSnapshot {
+  private toSnapshot(thread: ManagedThread, fullMessage: boolean): ThreadSnapshot {
+    let latestAgentMessage = thread.latestAgentMessage;
+    let messageTruncated: boolean | undefined;
+    let totalMessageChars: number | undefined;
+
+    if (!fullMessage && latestAgentMessage && latestAgentMessage.length > DEFAULT_MAX_MESSAGE_CHARS) {
+      totalMessageChars = latestAgentMessage.length;
+      messageTruncated = true;
+      latestAgentMessage = `${latestAgentMessage.slice(0, DEFAULT_MAX_MESSAGE_CHARS)}\n...[truncated; call codex_read with full_message=true for all ${totalMessageChars} chars]`;
+    }
+
     return {
       threadId: thread.threadId,
+      agent: thread.agent,
       status: thread.status,
       cwd: thread.cwd,
       model: thread.model,
+      reasoningEffort: thread.reasoningEffort,
       sandbox: thread.sandbox,
-      approvalPolicy: thread.approvalPolicy,
       activeTurnId: thread.activeTurnId,
       lastTurnId: thread.lastTurnId,
       lastTurnStatus: thread.lastTurnStatus,
       lastTurnError: thread.lastTurnError,
       activeActivity: thread.activeActivity,
-      latestAgentMessage: thread.latestAgentMessage,
+      latestAgentMessage,
+      ...(messageTruncated ? { messageTruncated, totalMessageChars } : {}),
       fileChanges: [...thread.fileChanges],
-      pendingApprovals: Array.from(thread.pendingApprovals.values()),
-      recentItems: [...thread.recentItems],
+      recentItems: thread.recentItems.slice(-DEFAULT_SNAPSHOT_ITEMS),
       updatedAt: thread.updatedAt,
     };
   }

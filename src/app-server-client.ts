@@ -35,6 +35,7 @@ export interface ThreadStartOptions {
   model?: string;
   sandbox?: SandboxMode;
   approvalPolicy?: ApprovalPolicy;
+  developerInstructions?: string;
 }
 
 /** Minimal `thread/start` response shape needed by the bridge. */
@@ -48,12 +49,40 @@ export interface ThreadStartResult {
   cwd?: string;
 }
 
+/** Minimal `thread/resume` response shape needed by the bridge. */
+export interface ThreadResumeResult {
+  thread: {
+    id: string;
+    cwd?: string;
+    turns?: Array<{
+      id?: string;
+      status?: string;
+      error?: { message?: string } | null;
+      items?: Array<Record<string, unknown>>;
+    }>;
+  };
+  model?: string;
+  cwd?: string;
+  sandbox?: unknown;
+}
+
 /** Minimal `turn/start` response shape needed by the bridge. */
 export interface TurnStartResult {
   turn: {
     id: string;
     status?: string;
   };
+}
+
+/** Compact model catalog entry returned by `model/list`. */
+export interface AvailableModel {
+  id: string;
+  model: string;
+  displayName: string;
+  description: string;
+  isDefault: boolean;
+  defaultReasoningEffort: ReasoningEffort;
+  supportedReasoningEfforts: ReasoningEffort[];
 }
 
 /** Callbacks invoked by `CodexAppServerClient` for asynchronous protocol events. */
@@ -65,18 +94,22 @@ export interface AppServerEventHandlers {
 
 interface PendingRpc {
   method: string;
+  timer: NodeJS.Timeout;
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
 }
 
+const DEFAULT_RPC_TIMEOUT_MS = 30_000;
+
 /**
  * Isolated JSON-RPC client owning a single long-lived `codex app-server` child process.
  *
- * Isolating wire framing, handshake, and process-group teardown here keeps schema updates
- * across `codex-cli` releases localized to one module.
+ * Isolating wire framing, handshake, per-RPC timeouts, and process-group teardown here
+ * keeps schema updates across `codex-cli` releases localized to one module.
  */
 export class CodexAppServerClient {
   private readonly codexBin: string;
+  private readonly rpcTimeoutMs: number;
   private readonly handlers: AppServerEventHandlers;
   private proc: ChildProcessWithoutNullStreams | null = null;
   private startPromise: Promise<void> | null = null;
@@ -84,9 +117,14 @@ export class CodexAppServerClient {
   private readonly pending = new Map<RpcId, PendingRpc>();
   private shuttingDown = false;
 
-  constructor(handlers: AppServerEventHandlers, codexBin = process.env.CODEX_BIN || "codex") {
+  constructor(
+    handlers: AppServerEventHandlers,
+    codexBin = process.env.CODEX_BIN || "codex",
+    rpcTimeoutMs = Number(process.env.CODEX_RPC_TIMEOUT_MS) || DEFAULT_RPC_TIMEOUT_MS,
+  ) {
     this.handlers = handlers;
     this.codexBin = codexBin;
+    this.rpcTimeoutMs = rpcTimeoutMs > 0 ? rpcTimeoutMs : DEFAULT_RPC_TIMEOUT_MS;
   }
 
   /** Returns true when the underlying `codex app-server` child process is alive. */
@@ -99,6 +137,9 @@ export class CodexAppServerClient {
    * handshake. Concurrent callers share a single startup promise.
    */
   async ensureStarted(): Promise<void> {
+    if (this.shuttingDown) {
+      throw new Error("codex app-server client is shutting down");
+    }
     if (this.isRunning() && !this.startPromise) {
       return;
     }
@@ -119,8 +160,44 @@ export class CodexAppServerClient {
       cwd: options.cwd,
       model: options.model ?? null,
       sandbox: options.sandbox ?? "workspace-write",
-      approvalPolicy: options.approvalPolicy ?? "on-request",
+      approvalPolicy: options.approvalPolicy ?? "never",
+      developerInstructions: options.developerInstructions ?? null,
     })) as ThreadStartResult;
+  }
+
+  /** Resumes an existing thread from disk by `threadId` after a bridge restart. */
+  async threadResume(threadId: string): Promise<ThreadResumeResult> {
+    await this.ensureStarted();
+    return (await this.request("thread/resume", {
+      threadId,
+      excludeTurns: false,
+    })) as ThreadResumeResult;
+  }
+
+  /** Lists non-hidden models and their supported reasoning efforts from `codex app-server`. */
+  async modelList(): Promise<AvailableModel[]> {
+    await this.ensureStarted();
+    const res = (await this.request("model/list", { includeHidden: false })) as {
+      data?: Array<{
+        id: string;
+        model: string;
+        displayName?: string;
+        description?: string;
+        isDefault?: boolean;
+        defaultReasoningEffort?: ReasoningEffort;
+        supportedReasoningEfforts?: Array<{ reasoningEffort: ReasoningEffort }>;
+      }>;
+    };
+
+    return (res?.data ?? []).map((m) => ({
+      id: m.id,
+      model: m.model,
+      displayName: m.displayName ?? m.model,
+      description: m.description ?? "",
+      isDefault: Boolean(m.isDefault),
+      defaultReasoningEffort: m.defaultReasoningEffort ?? "medium",
+      supportedReasoningEfforts: (m.supportedReasoningEfforts ?? []).map((e) => e.reasoningEffort),
+    }));
   }
 
   /** Starts a new asynchronous turn on an existing thread. */
@@ -181,57 +258,22 @@ export class CodexAppServerClient {
     const child = this.proc;
     this.proc = null;
 
-    for (const [id, pending] of this.pending.entries()) {
-      pending.reject(new Error(`codex app-server shutting down before ${pending.method} resolved`));
-      this.pending.delete(id);
-    }
+    this.rejectAllPending(new Error("codex app-server shutting down"));
 
     if (!child || child.exitCode !== null) {
       return;
     }
 
-    const pid = child.pid;
-    this.log("info", `stopping codex app-server process group (pid=${pid ?? "unknown"})`);
-
-    const killGroup = (signal: NodeJS.Signals): void => {
-      if (!pid) return;
-      try {
-        // Negative PID targets the entire process group created via `detached: true`.
-        process.kill(-pid, signal);
-      } catch {
-        try {
-          child.kill(signal);
-        } catch {
-          // Process already exited.
-        }
-      }
-    };
-
-    try {
-      child.stdin.end();
-    } catch {
-      // Ignore broken pipe during teardown.
-    }
-
-    killGroup("SIGTERM");
-
-    await new Promise<void>((resolve) => {
-      const timer = setTimeout(() => {
-        killGroup("SIGKILL");
-        resolve();
-      }, 2500);
-      timer.unref();
-      child.once("exit", () => {
-        clearTimeout(timer);
-        resolve();
-      });
-    });
+    await this.terminateChild(child);
   }
 
   // --- Internal process lifecycle and JSONL transport ---
 
   private async spawnAndInitialize(): Promise<void> {
-    this.shuttingDown = false;
+    if (this.shuttingDown) {
+      throw new Error("codex app-server client is shutting down");
+    }
+
     this.log("info", `spawning ${this.codexBin} app-server --listen stdio://`);
 
     const child = spawn(this.codexBin, ["app-server", "--listen", "stdio://"], {
@@ -273,30 +315,92 @@ export class CodexAppServerClient {
       }
     });
 
-    // Perform JSON-RPC handshake before issuing any thread/turn requests.
-    await this.request("initialize", {
-      clientInfo: {
-        name: "codex-app-server-mcp",
-        title: "Codex App-Server MCP Bridge",
-        version: "0.1.0",
-      },
-      capabilities: {
-        experimentalApi: false,
-        requestAttestation: false,
-      },
+    try {
+      await this.request("initialize", {
+        clientInfo: {
+          name: "codex-app-server-mcp",
+          title: "Codex App-Server MCP Bridge",
+          version: "0.2.0",
+        },
+        capabilities: {
+          experimentalApi: false,
+          requestAttestation: false,
+        },
+      });
+      if (this.shuttingDown || this.proc !== child) {
+        await this.terminateChild(child);
+        throw new Error("codex app-server client shut down during initialization");
+      }
+      this.notify("initialized", {});
+      this.log("info", "codex app-server initialized");
+    } catch (err) {
+      if (this.proc === child) {
+        this.proc = null;
+      }
+      await this.terminateChild(child);
+      throw err;
+    }
+  }
+
+  private async terminateChild(child: ChildProcessWithoutNullStreams): Promise<void> {
+    if (child.exitCode !== null) return;
+
+    const pid = child.pid;
+    this.log("info", `stopping codex app-server process group (pid=${pid ?? "unknown"})`);
+
+    const killGroup = (signal: NodeJS.Signals): void => {
+      if (!pid) return;
+      try {
+        process.kill(-pid, signal);
+      } catch {
+        try {
+          child.kill(signal);
+        } catch {
+          // Process already exited.
+        }
+      }
+    };
+
+    try {
+      child.stdin.end();
+    } catch {
+      // Ignore broken pipe during teardown.
+    }
+
+    killGroup("SIGTERM");
+
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        killGroup("SIGKILL");
+        resolve();
+      }, 2500);
+      timer.unref();
+      child.once("exit", () => {
+        clearTimeout(timer);
+        resolve();
+      });
     });
-    this.notify("initialized", {});
-    this.log("info", "codex app-server initialized");
   }
 
   private request(method: string, params: Record<string, unknown>): Promise<unknown> {
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { method, resolve, reject });
+      const timer = setTimeout(() => {
+        const entry = this.pending.get(id);
+        if (!entry) return;
+        this.pending.delete(id);
+        entry.reject(
+          new Error(`codex app-server RPC '${method}' timed out after ${this.rpcTimeoutMs}ms`),
+        );
+      }, this.rpcTimeoutMs);
+      timer.unref();
+
+      this.pending.set(id, { method, timer, resolve, reject });
       try {
         // Codex app-server omits `"jsonrpc": "2.0"` on the wire.
         this.sendRaw({ id, method, params });
       } catch (err) {
+        clearTimeout(timer);
         this.pending.delete(id);
         reject(err instanceof Error ? err : new Error(String(err)));
       }
@@ -331,6 +435,7 @@ export class CodexAppServerClient {
       const id = msg.id as RpcId;
       const pending = this.pending.get(id);
       if (!pending) return;
+      clearTimeout(pending.timer);
       this.pending.delete(id);
 
       if (msg.error && typeof msg.error === "object") {
@@ -367,6 +472,7 @@ export class CodexAppServerClient {
 
   private rejectAllPending(error: Error): void {
     for (const [id, pending] of this.pending.entries()) {
+      clearTimeout(pending.timer);
       pending.reject(error);
       this.pending.delete(id);
     }
