@@ -1,6 +1,6 @@
 {
   "name": "codex-app-server-mcp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Minimal stdio MCP bridge exposing OpenAI codex app-server as persistent, steerable subagents for Antigravity CLI and other MCP clients.",
   "type": "module",
   "main": "dist/index.js",

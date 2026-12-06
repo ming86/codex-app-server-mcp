@@ -3,10 +3,9 @@ import { resolve } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
+import { loadAgentProfiles, resolveAgentProfile } from "./agent-profiles.js";
 import {
   CodexAppServerClient,
-  type ApprovalDecision,
-  type ApprovalPolicy,
   type ReasoningEffort,
   type SandboxMode,
 } from "./app-server-client.js";
@@ -26,14 +25,13 @@ const appServer = new CodexAppServerClient({
   },
   onServerRequest: (request) => {
     if (APPROVAL_METHODS.has(request.method)) {
-      const { attached } = store.recordApprovalRequest(request);
-      if (!attached) {
-        // Never leave `codex app-server` hanging when an approval targets an untracked thread.
-        appServer.respondToServerRequest(request.id, { decision: "decline" });
-      }
+      // Auto-approve within the thread's configured sandbox so background subagents never hang.
+      process.stderr.write(
+        `[codex-app-server-mcp] [info] auto-approving ${request.method} (id=${String(request.id)})\n`,
+      );
+      appServer.respondToServerRequest(request.id, { decision: "accept" });
       return;
     }
-    // Reject unsupported interactive server requests cleanly instead of letting Codex hang.
     appServer.respondErrorToServerRequest(
       request.id,
       -32601,
@@ -47,10 +45,10 @@ const appServer = new CodexAppServerClient({
 
 const server = new McpServer({
   name: "codex-app-server-mcp",
-  version: "0.1.0",
+  version: "0.2.0",
 });
 
-/** Helper formatting structured JSON responses for MCP tool outputs. */
+/** Formats structured JSON responses for MCP tool outputs. */
 function jsonResult(payload: unknown, isError = false) {
   return {
     isError,
@@ -65,85 +63,139 @@ function errorResult(err: unknown, threadId?: string) {
   return jsonResult(snapshot ? { error: message, snapshot } : { error: message }, true);
 }
 
+/** Ensures a `thread_id` is tracked in memory, transparently resuming it via `thread/resume` after restarts. */
+async function ensureThreadTracked(threadId: string) {
+  const existing = store.get(threadId);
+  if (existing) return existing;
+  const resumed = await appServer.threadResume(threadId);
+  return store.hydrateResumedThread(resumed);
+}
+
 // --- 1. codex_spawn ---
 server.registerTool(
   "codex_spawn",
   {
-    title: "Spawn Codex Subagent Thread",
+    title: "Spawn Codex Subagent",
     description:
-      "Start a new persistent Codex thread via codex app-server and kick off its first turn. Returns thread_id immediately when background=true (default) so the caller can continue working.",
+      "Start a persistent Codex subagent thread via codex app-server. Omit `agent` for the general Codex agent, or pass a custom agent name from ~/.codex/agents/*.toml. Approvals are handled automatically inside the thread sandbox. Use mode='sync' for quick tasks or mode='background' (default) for longer work, then poll/wait with codex_read.",
     inputSchema: {
       prompt: z.string().min(1).describe("Task instruction for Codex."),
       cwd: z.string().min(1).describe("Absolute working directory for the Codex thread."),
-      model: z.string().optional().describe("Optional Codex model override."),
-      sandbox: z
-        .enum(["read-only", "workspace-write", "danger-full-access"])
-        .default("workspace-write")
-        .describe("Sandbox mode for the thread."),
-      approval_policy: z
-        .enum(["untrusted", "on-request", "never"])
-        .default("on-request")
-        .describe("Approval policy for shell commands and file edits."),
-      effort: z
+      agent: z
+        .string()
+        .optional()
+        .describe(
+          "Optional custom agent name from ~/.codex/agents/*.toml (or <cwd>/.codex/agents/*.toml). Omit for general Codex.",
+        ),
+      model: z
+        .string()
+        .optional()
+        .describe("Optional model override (overrides the custom agent's model if set)."),
+      reasoning_effort: z
         .enum(["minimal", "low", "medium", "high", "xhigh"])
         .optional()
-        .describe("Optional reasoning effort override."),
-      background: z
-        .boolean()
-        .default(true)
-        .describe("If true, return immediately with thread_id; if false, wait for turn completion."),
+        .describe(
+          "Optional reasoning effort override (overrides the custom agent's model_reasoning_effort if set).",
+        ),
+      sandbox: z
+        .enum(["read-only", "workspace-write", "danger-full-access"])
+        .optional()
+        .describe("Optional sandbox override (defaults to agent's sandbox_mode or 'workspace-write')."),
+      mode: z
+        .enum(["background", "sync"])
+        .default("background")
+        .describe(
+          "background (default) returns thread_id immediately; sync waits up to timeout_sec and returns the result.",
+        ),
+      developer_instructions: z
+        .string()
+        .optional()
+        .describe("Optional extra role/output instructions appended after any custom agent instructions."),
       timeout_sec: z
         .number()
         .int()
         .min(5)
-        .max(3600)
-        .default(300)
-        .describe("Wait timeout in seconds when background=false."),
+        .max(300)
+        .default(45)
+        .describe("Wait timeout in seconds when mode='sync' (keep <= 60s to avoid client timeouts)."),
     },
   },
-  async ({ prompt, cwd, model, sandbox, approval_policy, effort, background, timeout_sec }) => {
+  async ({
+    prompt,
+    cwd,
+    agent,
+    model,
+    reasoning_effort,
+    sandbox,
+    mode,
+    developer_instructions,
+    timeout_sec,
+  }) => {
     const resolvedCwd = resolve(cwd);
+    const profile = agent ? resolveAgentProfile(agent, resolvedCwd) : undefined;
+
+    if (agent && !profile) {
+      const available = Array.from(loadAgentProfiles(resolvedCwd).values()).map((p) => p.name);
+      return jsonResult(
+        {
+          error: `Unknown custom agent '${agent}'. Omit 'agent' for general Codex, or choose one of the available agents.`,
+          availableAgents: available,
+        },
+        true,
+      );
+    }
+
+    const effectiveModel = model ?? profile?.model;
+    const effectiveEffort = (reasoning_effort ?? profile?.reasoningEffort) as
+      | ReasoningEffort
+      | undefined;
+    const effectiveSandbox: SandboxMode =
+      (sandbox as SandboxMode | undefined) ?? profile?.sandbox ?? "workspace-write";
+    const combinedInstructions = [profile?.developerInstructions, developer_instructions]
+      .filter((s): s is string => Boolean(s && s.trim()))
+      .join("\n\n");
+
     let threadId: string | undefined;
     try {
       const threadRes = await appServer.threadStart({
         cwd: resolvedCwd,
-        model,
-        sandbox: sandbox as SandboxMode,
-        approvalPolicy: approval_policy as ApprovalPolicy,
+        model: effectiveModel,
+        sandbox: effectiveSandbox,
+        approvalPolicy: "never",
+        developerInstructions: combinedInstructions || undefined,
       });
       threadId = threadRes.thread.id;
 
-      // Register BEFORE `turn/start` so early notifications or fast failures are never dropped.
+      // Register BEFORE `turn/start` so early notifications or fast completions are never dropped.
       store.registerThread({
         threadId,
+        agent: profile?.name ?? null,
         cwd: threadRes.cwd ?? resolvedCwd,
-        model: threadRes.model ?? model ?? null,
-        sandbox: sandbox as SandboxMode,
-        approvalPolicy: approval_policy as ApprovalPolicy,
+        model: threadRes.model ?? effectiveModel ?? null,
+        reasoningEffort: effectiveEffort ?? null,
+        sandbox: effectiveSandbox,
       });
 
-      const turnRes = await appServer.turnStart(
-        threadId,
-        prompt,
-        effort as ReasoningEffort | undefined,
-      );
+      const turnRes = await appServer.turnStart(threadId, prompt, effectiveEffort);
       const turnId = turnRes.turn.id;
       store.bindTurnId(threadId, turnId);
 
-      if (background) {
+      if (mode === "background") {
         return jsonResult({
           threadId,
           turnId,
+          agent: profile?.name ?? null,
           status: store.getSnapshot(threadId)?.status ?? "running",
           cwd: threadRes.cwd ?? resolvedCwd,
-          model: threadRes.model ?? model ?? null,
+          model: threadRes.model ?? effectiveModel ?? null,
+          reasoningEffort: effectiveEffort ?? null,
+          sandbox: effectiveSandbox,
         });
       }
 
       const settled = await store.waitForTurnSettlement(threadId, timeout_sec * 1000);
       return jsonResult(settled);
     } catch (err) {
-      // Clean up orphaned thread if `turnStart` failed after `threadStart` succeeded.
       if (threadId) {
         store.remove(threadId);
         try {
@@ -157,59 +209,77 @@ server.registerTool(
   },
 );
 
-// --- 2. codex_status ---
+// --- 2. codex_read ---
 server.registerTool(
-  "codex_status",
+  "codex_read",
   {
-    title: "Check Codex Thread Status",
+    title: "Read Codex Subagent Status, Result, or Capabilities",
     description:
-      "Non-blocking snapshot of one Codex thread (or all managed threads if thread_id is omitted), including live activity, latest assistant message, file changes, and pending approvals.",
+      "Omit thread_id to list all tracked threads, available custom agents (~/.codex/agents/*.toml), and available Codex models with supported reasoning_effort levels. Provide thread_id to read a non-blocking snapshot (wait=false) or block until turn completion (wait=true). A timedOut=true response is normal for long tasks—call codex_read(wait=true) again rather than respawning.",
     inputSchema: {
       thread_id: z
         .string()
         .optional()
-        .describe("Thread ID to inspect. Omit to list all tracked threads."),
-    },
-  },
-  async ({ thread_id }) => {
-    if (!thread_id) {
-      return jsonResult({
-        appServerRunning: appServer.isRunning(),
-        threads: store.listSnapshots(),
-      });
-    }
-    const snapshot = store.getSnapshot(thread_id);
-    if (!snapshot) {
-      return jsonResult({ error: `Unknown thread_id: ${thread_id}` }, true);
-    }
-    return jsonResult(snapshot);
-  },
-);
-
-// --- 3. codex_wait ---
-server.registerTool(
-  "codex_wait",
-  {
-    title: "Wait for Codex Turn Completion",
-    description:
-      "Block until the active turn completes, fails, is interrupted, or pauses for approval (or timeout_sec elapses). Leaves completed threads on standby for follow-up messages.",
-    inputSchema: {
-      thread_id: z.string().min(1).describe("Thread ID to wait on."),
+        .describe("Thread ID to inspect or wait on. Omit to list threads, agents, and models."),
+      cwd: z
+        .string()
+        .optional()
+        .describe("Optional workspace path when listing agents so <cwd>/.codex/agents/*.toml is included."),
+      wait: z
+        .boolean()
+        .default(false)
+        .describe("When true with thread_id, block until the active turn settles or timeout_sec elapses."),
       timeout_sec: z
         .number()
         .int()
         .min(1)
-        .max(3600)
-        .default(300)
-        .describe("Maximum seconds to wait before returning current progress."),
+        .max(300)
+        .default(45)
+        .describe("Maximum seconds to wait when wait=true (keep <= 60s to avoid client timeouts)."),
+      full_message: z
+        .boolean()
+        .default(false)
+        .describe("If true, return the full untruncated latestAgentMessage."),
     },
   },
-  async ({ thread_id, timeout_sec }) => {
-    if (!store.get(thread_id)) {
-      return jsonResult({ error: `Unknown thread_id: ${thread_id}` }, true);
+  async ({ thread_id, cwd, wait, timeout_sec, full_message }) => {
+    if (!thread_id) {
+      const resolvedCwd = cwd ? resolve(cwd) : undefined;
+      const agents = Array.from(loadAgentProfiles(resolvedCwd).values()).map((a) => ({
+        name: a.name,
+        description: a.description ?? null,
+        model: a.model ?? null,
+        reasoningEffort: a.reasoningEffort ?? null,
+        sandbox: a.sandbox ?? null,
+      }));
+
+      let availableModels: unknown[] = [];
+      let modelsError: string | undefined;
+      try {
+        availableModels = await appServer.modelList();
+      } catch (err) {
+        modelsError = err instanceof Error ? err.message : String(err);
+      }
+
+      return jsonResult({
+        appServerRunning: appServer.isRunning(),
+        threads: store.listSnapshots(),
+        availableAgents: agents,
+        availableModels,
+        ...(modelsError ? { modelsError } : {}),
+      });
     }
+
     try {
-      const result = await store.waitForTurnSettlement(thread_id, timeout_sec * 1000);
+      await ensureThreadTracked(thread_id);
+      if (!wait) {
+        const snapshot = store.getSnapshot(thread_id, full_message);
+        if (!snapshot) {
+          return jsonResult({ error: `Unknown thread_id: ${thread_id}` }, true);
+        }
+        return jsonResult(snapshot);
+      }
+      const result = await store.waitForTurnSettlement(thread_id, timeout_sec * 1000, full_message);
       return jsonResult(result);
     } catch (err) {
       return errorResult(err, thread_id);
@@ -217,77 +287,74 @@ server.registerTool(
   },
 );
 
-// --- 4. codex_send ---
+// --- 3. codex_send ---
 server.registerTool(
   "codex_send",
   {
-    title: "Send Follow-up or Steer Active Codex Thread",
+    title: "Send Follow-up or Steer Codex Subagent",
     description:
-      "Send a message to an existing thread: uses turn/steer mid-flight if the thread is currently running, or starts a new turn via turn/start if the thread is on standby.",
+      "Send a message to an existing thread: steers mid-flight via turn/steer if running, or starts a new turn via turn/start if standby. Automatically resumes the thread via thread/resume if the MCP server was restarted.",
     inputSchema: {
       thread_id: z.string().min(1).describe("Target thread ID."),
       message: z.string().min(1).describe("Follow-up instruction or mid-flight steering message."),
-      effort: z
+      reasoning_effort: z
         .enum(["minimal", "low", "medium", "high", "xhigh"])
         .optional()
         .describe("Optional reasoning effort override when starting a new turn on a standby thread."),
       wait: z
         .boolean()
         .default(false)
-        .describe("If true, wait until the turn settles after sending."),
+        .describe("If true, wait up to timeout_sec until the turn settles after sending."),
       timeout_sec: z
         .number()
         .int()
         .min(1)
-        .max(3600)
-        .default(300)
+        .max(300)
+        .default(45)
         .describe("Wait timeout in seconds when wait=true."),
+      full_message: z
+        .boolean()
+        .default(false)
+        .describe("If true with wait=true, return the full untruncated latestAgentMessage."),
     },
   },
-  async ({ thread_id, message, effort, wait, timeout_sec }) => {
-    const thread = store.get(thread_id);
-    if (!thread) {
-      return jsonResult({ error: `Unknown thread_id: ${thread_id}` }, true);
-    }
-    if (thread.status === "needs_approval") {
-      return jsonResult(
-        {
-          error:
-            "Thread is paused waiting for approval. Resolve pending approvals via codex_approve first.",
-          snapshot: store.getSnapshot(thread_id),
-        },
-        true,
-      );
-    }
-
-    const startNewTurn = async (): Promise<string> => {
-      const rollback = store.prepareTurnStart(thread_id);
-      try {
-        const turnRes = await appServer.turnStart(
-          thread_id,
-          message,
-          effort as ReasoningEffort | undefined,
-        );
-        store.bindTurnId(thread_id, turnRes.turn.id);
-        return turnRes.turn.id;
-      } catch (err) {
-        store.rollbackTurnStart(thread_id, rollback);
-        throw err;
-      }
-    };
-
+  async ({ thread_id, message, reasoning_effort, wait, timeout_sec, full_message }) => {
     try {
+      const thread = await ensureThreadTracked(thread_id);
+      const effort = reasoning_effort as ReasoningEffort | undefined;
+
+      const startNewTurn = async (): Promise<string> => {
+        const rollback = store.prepareTurnStart(thread_id, effort);
+        try {
+          const turnRes = await appServer.turnStart(thread_id, message, effort);
+          store.bindTurnId(thread_id, turnRes.turn.id);
+          return turnRes.turn.id;
+        } catch (err) {
+          store.rollbackTurnStart(thread_id, rollback);
+          throw err;
+        }
+      };
+
       let mode: "steer" | "new_turn";
       let turnId: string;
 
-      if (thread.status === "running" && thread.activeTurnId) {
+      if (thread.status === "running") {
+        if (!thread.activeTurnId) {
+          return jsonResult(
+            {
+              error:
+                "Thread is starting a turn and does not have an active turnId yet. Retry shortly or call codex_read.",
+              snapshot: store.getSnapshot(thread_id),
+            },
+            true,
+          );
+        }
         const activeTurnId = thread.activeTurnId;
         try {
           await appServer.turnSteer(thread_id, activeTurnId, message);
           mode = "steer";
           turnId = activeTurnId;
         } catch (steerErr) {
-          // If the active turn finished just before `turn/steer` arrived, fall back to a new turn.
           const refreshed = store.get(thread_id);
           if (refreshed && refreshed.status === "standby") {
             mode = "new_turn";
@@ -310,7 +377,7 @@ server.registerTool(
         });
       }
 
-      const settled = await store.waitForTurnSettlement(thread_id, timeout_sec * 1000);
+      const settled = await store.waitForTurnSettlement(thread_id, timeout_sec * 1000, full_message);
       return jsonResult({ mode, ...settled });
     } catch (err) {
       return errorResult(err, thread_id);
@@ -318,114 +385,65 @@ server.registerTool(
   },
 );
 
-// --- 5. codex_approve ---
+// --- 4. codex_stop ---
 server.registerTool(
-  "codex_approve",
+  "codex_stop",
   {
-    title: "Respond to Pending Codex Approval",
+    title: "Interrupt or Archive Codex Subagent",
     description:
-      "Approve or decline a pending shell command or file edit approval surfaced by codex_status / codex_wait.",
+      "Interrupt an active turn (waiting briefly until standby) so the thread can be resumed later. Set archive=true to also archive and close the thread. Automatically resumes untracked threads after bridge restarts.",
     inputSchema: {
-      thread_id: z.string().min(1).describe("Thread ID with the pending approval."),
-      request_id: z
-        .union([z.number(), z.string()])
-        .describe("Exact requestId from pendingApprovals."),
-      decision: z
-        .enum(["accept", "acceptForSession", "decline", "cancel"])
-        .describe("Decision sent back to codex app-server."),
+      thread_id: z.string().min(1).describe("Thread ID to interrupt or archive."),
+      archive: z
+        .boolean()
+        .default(false)
+        .describe("If false (default), only interrupts the active turn; if true, archives and closes the thread."),
     },
   },
-  async ({ thread_id, request_id, decision }) => {
-    const resolved = store.resolveApproval(thread_id, request_id);
-    if (!resolved) {
-      return jsonResult(
-        { error: `No pending approval ${String(request_id)} found for thread ${thread_id}` },
-        true,
-      );
-    }
+  async ({ thread_id, archive }) => {
     try {
-      appServer.respondToServerRequest(resolved.requestId, {
-        decision: decision as ApprovalDecision,
-      });
-      return jsonResult({
-        threadId: thread_id,
-        requestId: resolved.requestId,
-        decision,
-        snapshot: store.getSnapshot(thread_id),
-      });
-    } catch (err) {
-      return errorResult(err, thread_id);
-    }
-  },
-);
+      let thread = store.get(thread_id);
+      if (!thread) {
+        try {
+          thread = await ensureThreadTracked(thread_id);
+        } catch (resumeErr) {
+          if (archive) {
+            await appServer.threadArchive(thread_id);
+            return jsonResult({ threadId: thread_id, interrupted: false, archived: true });
+          }
+          throw resumeErr;
+        }
+      }
 
-// --- 6. codex_interrupt ---
-server.registerTool(
-  "codex_interrupt",
-  {
-    title: "Interrupt Active Codex Turn",
-    description:
-      "Stop a runaway turn cleanly via turn/interrupt and wait briefly for it to settle back to standby.",
-    inputSchema: {
-      thread_id: z.string().min(1).describe("Thread ID to interrupt."),
-    },
-  },
-  async ({ thread_id }) => {
-    const thread = store.get(thread_id);
-    if (!thread) {
-      return jsonResult({ error: `Unknown thread_id: ${thread_id}` }, true);
-    }
-    const activeTurnId = thread.activeTurnId;
-    if (!activeTurnId) {
-      return jsonResult({
-        threadId: thread_id,
-        interrupted: false,
-        reason: "No active turn to interrupt.",
-        snapshot: store.getSnapshot(thread_id),
-      });
-    }
-    try {
-      await appServer.turnInterrupt(thread_id, activeTurnId);
-      const settled = await store.waitForTurnSettlement(thread_id, 5000);
+      let interrupted = false;
+      let timedOut = false;
+      const activeTurnId = thread.activeTurnId;
+
+      if (activeTurnId) {
+        try {
+          await appServer.turnInterrupt(thread_id, activeTurnId);
+          interrupted = true;
+          const settled = await store.waitForTurnSettlement(thread_id, 5000);
+          timedOut = settled.timedOut;
+        } catch (err) {
+          if (!archive) throw err;
+        }
+      }
+
+      if (archive) {
+        await appServer.threadArchive(thread_id);
+        store.remove(thread_id);
+        return jsonResult({ threadId: thread_id, interrupted, archived: true });
+      }
+
       return jsonResult({
         threadId: thread_id,
         turnId: activeTurnId,
-        interrupted: true,
-        ...settled,
+        interrupted,
+        timedOut,
+        archived: false,
+        snapshot: store.getSnapshot(thread_id),
       });
-    } catch (err) {
-      return errorResult(err, thread_id);
-    }
-  },
-);
-
-// --- 7. codex_close ---
-server.registerTool(
-  "codex_close",
-  {
-    title: "Archive and Close Codex Thread",
-    description:
-      "Archive a finished thread in codex app-server and clear its in-memory bridge state.",
-    inputSchema: {
-      thread_id: z.string().min(1).describe("Thread ID to archive and close."),
-    },
-  },
-  async ({ thread_id }) => {
-    const thread = store.get(thread_id);
-    if (!thread) {
-      return jsonResult({ error: `Unknown thread_id: ${thread_id}` }, true);
-    }
-    try {
-      if (thread.activeTurnId) {
-        try {
-          await appServer.turnInterrupt(thread_id, thread.activeTurnId);
-        } catch {
-          // Proceed with archiving even if the turn already settled.
-        }
-      }
-      await appServer.threadArchive(thread_id);
-      store.remove(thread_id);
-      return jsonResult({ threadId: thread_id, closed: true });
     } catch (err) {
       return errorResult(err, thread_id);
     }
