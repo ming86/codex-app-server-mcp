@@ -99,7 +99,7 @@ server.registerTool(
       sandbox: z
         .enum(["read-only", "workspace-write", "danger-full-access"])
         .optional()
-        .describe("Optional sandbox override (defaults to agent's sandbox_mode or 'workspace-write')."),
+        .describe("Override the agent sandbox. Workspace profiles are capped at workspace-write unless explicitly overridden here. The default is workspace-write."),
       mode: z
         .enum(["background", "sync"])
         .default("background")
