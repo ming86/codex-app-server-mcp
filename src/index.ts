@@ -10,12 +10,6 @@ import {
 } from "./app-server-client.js";
 import { ThreadStore } from "./thread-store.js";
 
-/** Verified `codex-cli 0.173.0` v2 approval request methods expecting `{ decision }`. */
-const APPROVAL_METHODS = new Set([
-  "item/commandExecution/requestApproval",
-  "item/fileChange/requestApproval",
-]);
-
 const store = new ThreadStore();
 
 /** Effort labels come from each model's catalog entry and may change with the provider. */
@@ -26,18 +20,25 @@ const appServer = new CodexAppServerClient({
     store.handleNotification(notification);
   },
   onServerRequest: (request) => {
-    if (APPROVAL_METHODS.has(request.method)) {
-      // Auto-approve within the thread's configured sandbox so background subagents never hang.
-      process.stderr.write(
-        `[codex-app-server-mcp] [info] auto-approving ${request.method} (id=${String(request.id)})\n`,
-      );
-      appServer.respondToServerRequest(request.id, { decision: "accept" });
-      return;
+    // Prompts can request access beyond the sandbox. Resolve them without granting it.
+    switch (request.method) {
+      case "item/commandExecution/requestApproval":
+      case "item/fileChange/requestApproval":
+        appServer.respondToServerRequest(request.id, { decision: "decline" });
+        break;
+      case "item/permissions/requestApproval":
+        appServer.respondToServerRequest(request.id, { permissions: {}, scope: "turn" });
+        break;
+      default:
+        appServer.respondErrorToServerRequest(
+          request.id,
+          -32601,
+          `Unsupported server request in codex-app-server-mcp: ${request.method}`,
+        );
+        return;
     }
-    appServer.respondErrorToServerRequest(
-      request.id,
-      -32601,
-      `Unsupported server request in codex-app-server-mcp: ${request.method}`,
+    process.stderr.write(
+      `[codex-app-server-mcp] [warn] declined unexpected ${request.method} (id=${String(request.id)})\n`,
     );
   },
   onExit: (code, signal) => {
@@ -79,7 +80,7 @@ server.registerTool(
   {
     title: "Spawn Codex Subagent",
     description:
-      "Start a persistent Codex subagent thread via codex app-server. Omit `agent` for the general Codex agent, or pass a custom agent name from ~/.codex/agents/*.toml. Approvals are handled automatically inside the thread sandbox. Use mode='sync' for quick tasks or mode='background' (default) for longer work, then poll/wait with codex_read.",
+      "Start a persistent Codex subagent thread. Omit agent for general Codex. Global agents take precedence over workspace agents. Subagents run noninteractively and cannot obtain additional permissions through approval prompts. Use mode='sync' for quick tasks or mode='background' (default) for longer work, then poll/wait with codex_read.",
     inputSchema: {
       prompt: z.string().min(1).describe("Task instruction for Codex."),
       cwd: z.string().min(1).describe("Absolute working directory for the Codex thread."),

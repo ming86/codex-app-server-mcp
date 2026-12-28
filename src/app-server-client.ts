@@ -171,6 +171,7 @@ export class CodexAppServerClient {
     return (await this.request("thread/resume", {
       threadId,
       excludeTurns: false,
+      approvalPolicy: "never",
     })) as ThreadResumeResult;
   }
 
