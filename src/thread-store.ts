@@ -246,7 +246,7 @@ export class ThreadStore {
     thread.updatedAt = new Date().toISOString();
   }
 
-  /** Restores prior standby state (including previous message) if `turn/start` rejects. */
+  /** Restores prior state and wakes readers when a rejected `turn/start` returns to standby. */
   rollbackTurnStart(threadId: string, rollback: TurnStartRollback | undefined): void {
     const thread = this.threads.get(threadId);
     if (!thread || !rollback || thread.needsResume) return;
@@ -260,6 +260,9 @@ export class ThreadStore {
     thread.activeActivity = rollback.activeActivity;
     thread.fileChanges = rollback.fileChanges;
     thread.updatedAt = new Date().toISOString();
+    if (thread.status !== "running") {
+      this.wakeWaiters(threadId, this.toSnapshot(thread, false));
+    }
   }
 
   /** Returns the raw managed thread record, if tracked. */
