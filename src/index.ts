@@ -6,7 +6,6 @@ import { z } from "zod";
 import { loadAgentProfiles, resolveAgentProfile } from "./agent-profiles.js";
 import {
   CodexAppServerClient,
-  type ReasoningEffort,
   type SandboxMode,
 } from "./app-server-client.js";
 import { ThreadStore } from "./thread-store.js";
@@ -18,6 +17,9 @@ const APPROVAL_METHODS = new Set([
 ]);
 
 const store = new ThreadStore();
+
+/** Effort labels come from each model's catalog entry and may change with the provider. */
+const reasoningEffortSchema = z.string().trim().min(1).optional();
 
 const appServer = new CodexAppServerClient({
   onNotification: (notification) => {
@@ -91,12 +93,9 @@ server.registerTool(
         .string()
         .optional()
         .describe("Optional model override (overrides the custom agent's model if set)."),
-      reasoning_effort: z
-        .enum(["minimal", "low", "medium", "high", "xhigh"])
-        .optional()
-        .describe(
-          "Optional reasoning effort override (overrides the custom agent's model_reasoning_effort if set).",
-        ),
+      reasoning_effort: reasoningEffortSchema.describe(
+        "Override the agent's reasoning effort. Use a supportedReasoningEfforts value from codex_read for the selected model.",
+      ),
       sandbox: z
         .enum(["read-only", "workspace-write", "danger-full-access"])
         .optional()
@@ -146,11 +145,8 @@ server.registerTool(
     }
 
     const effectiveModel = model ?? profile?.model;
-    const effectiveEffort = (reasoning_effort ?? profile?.reasoningEffort) as
-      | ReasoningEffort
-      | undefined;
-    const effectiveSandbox: SandboxMode =
-      (sandbox as SandboxMode | undefined) ?? profile?.sandbox ?? "workspace-write";
+    const effectiveEffort = reasoning_effort ?? profile?.reasoningEffort;
+    const effectiveSandbox: SandboxMode = sandbox ?? profile?.sandbox ?? "workspace-write";
     const combinedInstructions = [profile?.developerInstructions, developer_instructions]
       .filter((s): s is string => Boolean(s && s.trim()))
       .join("\n\n");
@@ -297,10 +293,9 @@ server.registerTool(
     inputSchema: {
       thread_id: z.string().min(1).describe("Target thread ID."),
       message: z.string().min(1).describe("Follow-up instruction or mid-flight steering message."),
-      reasoning_effort: z
-        .enum(["minimal", "low", "medium", "high", "xhigh"])
-        .optional()
-        .describe("Optional reasoning effort override when starting a new turn on a standby thread."),
+      reasoning_effort: reasoningEffortSchema.describe(
+        "Override reasoning effort for a new turn. Use a supportedReasoningEfforts value from codex_read for the selected model.",
+      ),
       wait: z
         .boolean()
         .default(false)
@@ -321,12 +316,11 @@ server.registerTool(
   async ({ thread_id, message, reasoning_effort, wait, timeout_sec, full_message }) => {
     try {
       const thread = await ensureThreadTracked(thread_id);
-      const effort = reasoning_effort as ReasoningEffort | undefined;
-
+      /** Capture early notifications and restore the previous snapshot if the start fails. */
       const startNewTurn = async (): Promise<string> => {
-        const rollback = store.prepareTurnStart(thread_id, effort);
+        const rollback = store.prepareTurnStart(thread_id, reasoning_effort);
         try {
-          const turnRes = await appServer.turnStart(thread_id, message, effort);
+          const turnRes = await appServer.turnStart(thread_id, message, reasoning_effort);
           store.bindTurnId(thread_id, turnRes.turn.id);
           return turnRes.turn.id;
         } catch (err) {

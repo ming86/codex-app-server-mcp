@@ -10,8 +10,8 @@ export type ApprovalPolicy = "untrusted" | "on-request" | "never";
 /** Supported approval decisions returned to server-initiated approval requests. */
 export type ApprovalDecision = "accept" | "acceptForSession" | "decline" | "cancel";
 
-/** Reasoning effort levels accepted by `codex app-server` `turn/start`. */
-export type ReasoningEffort = "minimal" | "low" | "medium" | "high" | "xhigh";
+/** Server-defined reasoning effort values returned by the model catalog. */
+export type ReasoningEffort = string;
 
 /** JSON-RPC request id type used by `codex app-server`. */
 export type RpcId = number | string;
