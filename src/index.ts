@@ -6,6 +6,7 @@ import { z } from "zod";
 import { loadAgentProfiles, resolveAgentProfile } from "./agent-profiles.js";
 import {
   CodexAppServerClient,
+  isNoActiveTurnError,
   type SandboxMode,
 } from "./app-server-client.js";
 import { ThreadStore } from "./thread-store.js";
@@ -351,13 +352,19 @@ server.registerTool(
           mode = "steer";
           turnId = activeTurnId;
         } catch (steerErr) {
-          const refreshed = store.get(thread_id);
-          if (refreshed && refreshed.status === "standby") {
-            mode = "new_turn";
-            turnId = await startNewTurn();
-          } else {
+          // A timeout can follow successful delivery. Retry only a definitive rejection
+          // for the turn that just settled, while the same thread is still loaded.
+          const current = store.get(thread_id);
+          if (
+            !isNoActiveTurnError(steerErr) ||
+            current?.status !== "standby" ||
+            current.needsResume ||
+            current.lastTurnId !== activeTurnId
+          ) {
             throw steerErr;
           }
+          mode = "new_turn";
+          turnId = await startNewTurn();
         }
       } else {
         mode = "new_turn";

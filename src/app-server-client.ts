@@ -16,6 +16,38 @@ export type ReasoningEffort = string;
 /** JSON-RPC request id type used by `codex app-server`. */
 export type RpcId = number | string;
 
+/** Structured JSON-RPC error returned by `codex app-server`. */
+export class RpcError extends Error {
+  /** Method associated with the failed request. */
+  readonly method: string;
+  /** JSON-RPC error code when the server provides one. */
+  readonly code: number | undefined;
+  /** Original message returned by the server. */
+  readonly rpcMessage: string;
+  /** Optional JSON-RPC error data returned by the server. */
+  readonly data?: unknown;
+
+  /** Preserves the app-server error details and the bridge's existing display format. */
+  constructor(method: string, code: number | undefined, rpcMessage: string, data?: unknown) {
+    super(`codex app-server RPC error on ${method} (${code ?? "unknown"}): ${rpcMessage}`);
+    this.name = "RpcError";
+    this.method = method;
+    this.code = code;
+    this.rpcMessage = rpcMessage;
+    this.data = data;
+  }
+}
+
+/** Identifies only the app-server response for a missing active `turn/steer` target. */
+export function isNoActiveTurnError(error: unknown): boolean {
+  return (
+    error instanceof RpcError &&
+    error.method === "turn/steer" &&
+    error.code === -32600 &&
+    error.rpcMessage === "no active turn to steer"
+  );
+}
+
 /** Incoming JSON-RPC notification emitted by `codex app-server`. */
 export interface AppServerNotification {
   method: string;
@@ -445,6 +477,7 @@ export class CodexAppServerClient {
     }
   }
 
+  /** Dispatch a JSONL frame to its pending RPC, server-request handler, or notification handler. */
   private handleLine(line: string): void {
     let msg: Record<string, unknown>;
     try {
@@ -466,12 +499,11 @@ export class CodexAppServerClient {
       this.pending.delete(id);
 
       if (msg.error && typeof msg.error === "object") {
-        const errObj = msg.error as { code?: number; message?: string };
-        pending.reject(
-          new Error(
-            `codex app-server RPC error on ${pending.method} (${errObj.code ?? "unknown"}): ${errObj.message ?? JSON.stringify(msg.error)}`,
-          ),
-        );
+        const errObj = msg.error as { code?: unknown; message?: unknown; data?: unknown };
+        const code = typeof errObj.code === "number" ? errObj.code : undefined;
+        const message =
+          typeof errObj.message === "string" ? errObj.message : JSON.stringify(msg.error);
+        pending.reject(new RpcError(pending.method, code, message, errObj.data));
       } else {
         pending.resolve(msg.result);
       }
