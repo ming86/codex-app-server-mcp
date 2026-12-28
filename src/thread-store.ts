@@ -430,6 +430,7 @@ export class ThreadStore {
 
   // --- Internal helpers ---
 
+  /** Stores a compact item summary and records file paths only when changes applied successfully. */
   private recordItem(
     thread: ManagedThread,
     item: Record<string, unknown>,
@@ -457,12 +458,22 @@ export class ThreadStore {
       const paths = changes
         .map((c) => (c && typeof c === "object" ? (c as { path?: string }).path : undefined))
         .filter((p): p is string => typeof p === "string");
-      for (const p of paths) {
-        if (!thread.fileChanges.includes(p)) {
-          thread.fileChanges.push(p);
+      let outcome = "File change";
+      if (phase === "started") {
+        outcome = "Proposed";
+      } else if (item.status === "completed") {
+        outcome = "Modified";
+        for (const p of paths) {
+          if (!thread.fileChanges.includes(p)) {
+            thread.fileChanges.push(p);
+          }
         }
+      } else if (item.status === "failed") {
+        outcome = "Failed";
+      } else if (item.status === "declined") {
+        outcome = "Declined";
       }
-      summary = (paths.length > 0 ? `Modified: ${paths.join(", ")}` : "File change").slice(0, 160);
+      summary = `${outcome}: ${paths.join(", ") || "file change"}`.slice(0, 160);
       thread.activeActivity = phase === "started" ? summary : null;
     } else if (type === "reasoning") {
       const summaries = Array.isArray(item.summary)
