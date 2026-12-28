@@ -33,7 +33,8 @@ export interface ManagedThread {
   lastTurnStatus: string | null;
   lastTurnError: string | null;
   latestAgentMessage: string | null;
-  streamingAgentBuffer: string;
+  /** Identifies which item's deltas belong to latestAgentMessage. */
+  latestAgentMessageId: string | null;
   activeActivity: string | null;
   fileChanges: string[];
   recentItems: ActivitySummary[];
@@ -72,7 +73,8 @@ export interface TurnStartRollback {
   lastTurnStatus: string | null;
   lastTurnError: string | null;
   latestAgentMessage: string | null;
-  streamingAgentBuffer: string;
+  /** Restores the item identity alongside the saved message text. */
+  latestAgentMessageId: string | null;
   activeActivity: string | null;
   fileChanges: string[];
 }
@@ -135,7 +137,7 @@ export class ThreadStore {
       lastTurnStatus: "inProgress",
       lastTurnError: null,
       latestAgentMessage: null,
-      streamingAgentBuffer: "",
+      latestAgentMessageId: null,
       activeActivity: "Starting turn",
       fileChanges: [],
       recentItems: [],
@@ -155,16 +157,16 @@ export class ThreadStore {
     const now = new Date().toISOString();
     const turns = res.thread.turns ?? [];
     const lastTurn = turns.length > 0 ? turns[turns.length - 1] : undefined;
+    const lastTurnItems = lastTurn?.items ?? [];
 
     let latestAgentMessage: string | null = null;
-    for (let t = turns.length - 1; t >= 0 && !latestAgentMessage; t--) {
-      const items = turns[t]?.items ?? [];
-      for (let i = items.length - 1; i >= 0; i--) {
-        const item = items[i];
-        if (item?.type === "agentMessage" && typeof item.text === "string") {
-          latestAgentMessage = item.text;
-          break;
-        }
+    let latestAgentMessageId: string | null = null;
+    for (let i = lastTurnItems.length - 1; i >= 0; i--) {
+      const item = lastTurnItems[i];
+      if (item?.type === "agentMessage") {
+        latestAgentMessage = typeof item.text === "string" ? item.text : null;
+        latestAgentMessageId = typeof item.id === "string" ? item.id : null;
+        break;
       }
     }
 
@@ -183,7 +185,7 @@ export class ThreadStore {
       lastTurnStatus: lastTurn?.status ?? "completed",
       lastTurnError: lastTurn?.error?.message ?? null,
       latestAgentMessage,
-      streamingAgentBuffer: latestAgentMessage ?? "",
+      latestAgentMessageId,
       activeActivity: inProgress ? "Resumed in-progress turn" : null,
       fileChanges: [],
       recentItems: [],
@@ -201,7 +203,7 @@ export class ThreadStore {
 
   /**
    * Transitions a standby thread into `running` BEFORE calling `turn/start` so
-   * early streaming events are preserved and stale prior-turn replies are cleared.
+   * early streaming events are preserved and the next message starts with a clean buffer.
    */
   prepareTurnStart(threadId: string, effort?: ReasoningEffort): TurnStartRollback | undefined {
     const thread = this.threads.get(threadId);
@@ -213,7 +215,7 @@ export class ThreadStore {
       lastTurnStatus: thread.lastTurnStatus,
       lastTurnError: thread.lastTurnError,
       latestAgentMessage: thread.latestAgentMessage,
-      streamingAgentBuffer: thread.streamingAgentBuffer,
+      latestAgentMessageId: thread.latestAgentMessageId,
       activeActivity: thread.activeActivity,
       fileChanges: [...thread.fileChanges],
     };
@@ -223,7 +225,7 @@ export class ThreadStore {
     thread.lastTurnStatus = "inProgress";
     thread.lastTurnError = null;
     thread.latestAgentMessage = null;
-    thread.streamingAgentBuffer = "";
+    thread.latestAgentMessageId = null;
     thread.fileChanges = [];
     thread.activeActivity = "Starting turn";
     thread.updatedAt = new Date().toISOString();
@@ -256,7 +258,7 @@ export class ThreadStore {
     thread.lastTurnStatus = rollback.lastTurnStatus;
     thread.lastTurnError = rollback.lastTurnError;
     thread.latestAgentMessage = rollback.latestAgentMessage;
-    thread.streamingAgentBuffer = rollback.streamingAgentBuffer;
+    thread.latestAgentMessageId = rollback.latestAgentMessageId;
     thread.activeActivity = rollback.activeActivity;
     thread.fileChanges = rollback.fileChanges;
     thread.updatedAt = new Date().toISOString();
@@ -377,9 +379,6 @@ export class ThreadStore {
         thread.activeTurnId = null;
         thread.lastTurnStatus = turn?.status ?? "completed";
         thread.lastTurnError = turn?.error?.message ?? null;
-        if (!thread.latestAgentMessage && thread.streamingAgentBuffer.trim()) {
-          thread.latestAgentMessage = thread.streamingAgentBuffer;
-        }
         thread.activeActivity = null;
         thread.status = "standby";
         this.wakeWaiters(threadId, this.toSnapshot(thread, false));
@@ -388,10 +387,12 @@ export class ThreadStore {
 
       case "item/agentMessage/delta": {
         const delta = typeof params.delta === "string" ? params.delta : "";
-        if (delta) {
-          thread.streamingAgentBuffer += delta;
-          thread.latestAgentMessage = thread.streamingAgentBuffer;
+        // A final answer can follow several commentary items in the same turn.
+        if (typeof params.itemId === "string" && params.itemId !== thread.latestAgentMessageId) {
+          thread.latestAgentMessageId = params.itemId;
+          thread.latestAgentMessage = null;
         }
+        if (delta) thread.latestAgentMessage = (thread.latestAgentMessage ?? "") + delta;
         break;
       }
 
@@ -439,12 +440,13 @@ export class ThreadStore {
     const itemId = typeof item.id === "string" ? item.id : `${type}-${timestamp}`;
     let summary = type;
 
-    if (type === "agentMessage" && typeof item.text === "string") {
-      if (phase === "completed" || !thread.latestAgentMessage) {
-        thread.latestAgentMessage = item.text;
-        thread.streamingAgentBuffer = item.text;
+    if (type === "agentMessage") {
+      const text = typeof item.text === "string" ? item.text : null;
+      if (itemId !== thread.latestAgentMessageId || phase === "completed") {
+        thread.latestAgentMessageId = itemId;
+        thread.latestAgentMessage = text;
       }
-      summary = item.text.slice(0, 160);
+      if (text !== null) summary = text.slice(0, 160);
     } else if (type === "commandExecution") {
       const cmd = typeof item.command === "string" ? item.command : "(command)";
       const exit = typeof item.exitCode === "number" ? ` [exit ${item.exitCode}]` : "";
