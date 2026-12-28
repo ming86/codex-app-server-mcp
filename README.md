@@ -3,9 +3,16 @@
 Minimal, single-direction stdio MCP bridge that wraps OpenAI `codex app-server` as persistent, steerable Codex subagents for Antigravity CLI (or any MCP client).
 
 - **4-tool surface** modeled after GitHub Copilot CLI (`codex_spawn`, `codex_read`, `codex_send`, `codex_stop`).
-- **Native custom agents, models, and reasoning effort:** loads `~/.codex/agents/*.toml` (and optional `<cwd>/.codex/agents/*.toml`), discovers live models & supported `reasoning_effort` via `model/list`, and lets omit-`agent` calls run the general Codex agent.
-- **Auto-approve inside sandbox:** defaults to `approval_policy: "never"` (with automatic `accept` on any v2 approval prompt) so background subagents never silently hang.
-- **Cold-restart recovery & context protection:** transparently resumes threads via `thread/resume`, uses 45s default wait timeouts to avoid MCP client timeouts, and truncates oversized outputs unless `full_message: true`.
+- **Agent and model discovery.** Call `codex_read` without a thread ID to list custom agents and models. Choose a `reasoning_effort` from the model's `supportedReasoningEfforts`. The bridge passes nonempty effort labels through to Codex for validation.
+- **Noninteractive execution.** The bridge sets `approvalPolicy: "never"` on start and resume. It declines unexpected command and file approvals and grants no additional permissions when Codex requests them.
+- **Restart recovery.** The bridge resumes persisted threads by ID. If the app-server child exits, `codex_read` retains the last snapshot, including any interrupted turn's failure. The next follow-up resumes the thread with its known sandbox.
+- **Bounded waits and messages.** Waits default to 45 seconds. If a snapshot truncates a reply, use `codex_read` with `full_message: true` to retrieve the full text.
+
+## Agent selection and permissions
+
+Omit `agent` for general Codex. To include profiles from `<cwd>/.codex/agents/*.toml`, call `codex_read` with `cwd` and no `thread_id`. Global profiles from `~/.codex/agents/*.toml` take precedence when names match, ignoring case. The bridge skips invalid profiles and logs a warning to stderr.
+
+The default sandbox is `workspace-write`. Workspace profiles can narrow it to `read-only`. The bridge caps a workspace profile's `danger-full-access` setting at `workspace-write`. Global profiles may select any supported mode. An explicit `sandbox` argument to `codex_spawn` overrides the profile, including the workspace cap. Use `danger-full-access` only when you intend to disable sandbox restrictions.
 
 ## Prerequisites
 
@@ -27,6 +34,8 @@ npm run build
 | `codex_read` | Cache + `model/list` + `thread/resume` | Omit `thread_id` to list threads, available custom agents, and models; pass `thread_id` to inspect (`wait=false`) or block (`wait=true`, default 45s). |
 | `codex_send` | `turn/steer` / `turn/start` / `thread/resume` | Steer an active turn mid-flight or send a follow-up to a standby thread (auto-resumes after restarts). |
 | `codex_stop` | `turn/interrupt` / `thread/archive` | Interrupt an active turn (`archive=false`, default) or archive and close the thread (`archive=true`). |
+
+If a `codex_send` steering request times out, check `codex_read` before sending the instruction again. The turn may already have received it. The bridge retries as a new turn only when Codex explicitly rejects the steer because the active turn has ended and the bridge has observed that turn settle.
 
 ## Register in Antigravity CLI
 
