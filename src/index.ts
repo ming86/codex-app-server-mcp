@@ -66,11 +66,11 @@ function errorResult(err: unknown, threadId?: string) {
   return jsonResult(snapshot ? { error: message, snapshot } : { error: message }, true);
 }
 
-/** Ensures a `thread_id` is tracked in memory, transparently resuming it via `thread/resume` after restarts. */
-async function ensureThreadTracked(threadId: string) {
+/** Resume persisted threads when either the bridge or its app-server child has restarted. */
+async function ensureThreadLoaded(threadId: string) {
   const existing = store.get(threadId);
-  if (existing) return existing;
-  const resumed = await appServer.threadResume(threadId);
+  if (existing && !existing.needsResume) return existing;
+  const resumed = await appServer.threadResume(threadId, existing?.sandbox ?? undefined);
   return store.hydrateResumedThread(resumed);
 }
 
@@ -268,7 +268,8 @@ server.registerTool(
     }
 
     try {
-      await ensureThreadTracked(thread_id);
+      // Keep an interrupted turn's failure visible until a follow-up needs a live thread.
+      if (!store.get(thread_id)) await ensureThreadLoaded(thread_id);
       if (!wait) {
         const snapshot = store.getSnapshot(thread_id, full_message);
         if (!snapshot) {
@@ -316,7 +317,7 @@ server.registerTool(
   },
   async ({ thread_id, message, reasoning_effort, wait, timeout_sec, full_message }) => {
     try {
-      const thread = await ensureThreadTracked(thread_id);
+      const thread = await ensureThreadLoaded(thread_id);
       /** Capture early notifications and restore the previous snapshot if the start fails. */
       const startNewTurn = async (): Promise<string> => {
         const rollback = store.prepareTurnStart(thread_id, reasoning_effort);
@@ -398,12 +399,13 @@ server.registerTool(
   async ({ thread_id, archive }) => {
     try {
       let thread = store.get(thread_id);
-      if (!thread) {
+      if (!thread || thread.needsResume) {
         try {
-          thread = await ensureThreadTracked(thread_id);
+          thread = await ensureThreadLoaded(thread_id);
         } catch (resumeErr) {
           if (archive) {
             await appServer.threadArchive(thread_id);
+            store.remove(thread_id);
             return jsonResult({ threadId: thread_id, interrupted: false, archived: true });
           }
           throw resumeErr;

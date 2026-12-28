@@ -165,13 +165,14 @@ export class CodexAppServerClient {
     })) as ThreadStartResult;
   }
 
-  /** Resumes an existing thread from disk by `threadId` after a bridge restart. */
-  async threadResume(threadId: string): Promise<ThreadResumeResult> {
+  /** Resumes an existing thread, optionally restoring its known sandbox mode. */
+  async threadResume(threadId: string, sandbox?: SandboxMode): Promise<ThreadResumeResult> {
     await this.ensureStarted();
     return (await this.request("thread/resume", {
       threadId,
       excludeTurns: false,
       approvalPolicy: "never",
+      sandbox,
     })) as ThreadResumeResult;
   }
 

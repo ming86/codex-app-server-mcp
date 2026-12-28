@@ -26,6 +26,8 @@ export interface ManagedThread {
   reasoningEffort: ReasoningEffort | null;
   sandbox: SandboxMode | null;
   status: ManagedThreadStatus;
+  /** True when the current app-server process has not resumed this cached thread yet. */
+  needsResume: boolean;
   activeTurnId: string | null;
   lastTurnId: string | null;
   lastTurnStatus: string | null;
@@ -127,6 +129,7 @@ export class ThreadStore {
       reasoningEffort: params.reasoningEffort,
       sandbox: params.sandbox,
       status: "running",
+      needsResume: false,
       activeTurnId: null,
       lastTurnId: null,
       lastTurnStatus: "inProgress",
@@ -144,10 +147,10 @@ export class ThreadStore {
     return thread;
   }
 
-  /** Re-hydrates a thread resumed from disk via `thread/resume` after a bridge restart. */
+  /** Refreshes a stale record from `thread/resume`, including the last turn's latest agent message. */
   hydrateResumedThread(res: ThreadResumeResult): ManagedThread {
     const existing = this.threads.get(res.thread.id);
-    if (existing) return existing;
+    if (existing && !existing.needsResume) return existing;
 
     const now = new Date().toISOString();
     const turns = res.thread.turns ?? [];
@@ -168,12 +171,13 @@ export class ThreadStore {
     const inProgress = lastTurn?.status === "inProgress";
     const thread: ManagedThread = {
       threadId: res.thread.id,
-      agent: null,
+      agent: existing?.agent ?? null,
       cwd: res.cwd ?? res.thread.cwd ?? "",
       model: res.model ?? null,
-      reasoningEffort: null,
-      sandbox: parseResumedSandbox(res.sandbox),
+      reasoningEffort: existing?.reasoningEffort ?? null,
+      sandbox: parseResumedSandbox(res.sandbox) ?? existing?.sandbox ?? null,
       status: inProgress ? "running" : "standby",
+      needsResume: false,
       activeTurnId: inProgress ? (lastTurn?.id ?? null) : null,
       lastTurnId: lastTurn?.id ?? null,
       lastTurnStatus: lastTurn?.status ?? "completed",
@@ -188,7 +192,7 @@ export class ThreadStore {
           .filter((t) => t.id && t.status !== "inProgress")
           .map((t) => t.id as string),
       ),
-      createdAt: now,
+      createdAt: existing?.createdAt ?? now,
       updatedAt: now,
     };
     this.threads.set(thread.threadId, thread);
@@ -245,7 +249,7 @@ export class ThreadStore {
   /** Restores prior standby state (including previous message) if `turn/start` rejects. */
   rollbackTurnStart(threadId: string, rollback: TurnStartRollback | undefined): void {
     const thread = this.threads.get(threadId);
-    if (!thread || !rollback) return;
+    if (!thread || !rollback || thread.needsResume) return;
     thread.status = rollback.status;
     thread.activeTurnId = rollback.activeTurnId;
     thread.reasoningEffort = rollback.reasoningEffort;
@@ -402,11 +406,12 @@ export class ThreadStore {
     }
   }
 
-  /** Marks all active threads as failed/standby if `codex app-server` crashes unexpectedly. */
+  /** Marks every cached thread for resume and settles active turns if `codex app-server` exits. */
   handleAppServerExit(code: number | null, signal: NodeJS.Signals | null): void {
     const errorMsg = `codex app-server exited unexpectedly (code=${code}, signal=${signal})`;
     const now = new Date().toISOString();
     for (const thread of this.threads.values()) {
+      thread.needsResume = true;
       if (thread.status === "running") {
         thread.status = "standby";
         thread.activeTurnId = null;
