@@ -270,6 +270,7 @@ export class CodexAppServerClient {
 
   // --- Internal process lifecycle and JSONL transport ---
 
+  /** Attach the transport handlers before starting the app-server handshake. */
   private async spawnAndInitialize(): Promise<void> {
     if (this.shuttingDown) {
       throw new Error("codex app-server client is shutting down");
@@ -287,8 +288,7 @@ export class CodexAppServerClient {
 
     const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
     rl.on("line", (line) => {
-      if (!line.trim()) return;
-      this.handleLine(line);
+      if (this.proc === child && line.trim()) this.handleLine(line);
     });
 
     child.stderr.on("data", (chunk: Buffer) => {
@@ -298,22 +298,20 @@ export class CodexAppServerClient {
       }
     });
 
+    // A broken pipe reports errors on stdin independently of the child's exit.
+    child.stdin.on("error", (err) => {
+      this.failChild(child, new Error(`codex app-server stdin error: ${err.message}`, { cause: err }));
+    });
     child.on("error", (err) => {
-      this.log("error", `codex app-server spawn error: ${err.message}`);
-      this.rejectAllPending(new Error(`codex app-server error: ${err.message}`));
+      this.failChild(child, new Error(`codex app-server error: ${err.message}`, { cause: err }));
     });
 
     child.on("exit", (code, signal) => {
       this.log("info", `codex app-server exited (code=${code}, signal=${signal})`);
-      if (this.proc === child) {
-        this.proc = null;
-      }
-      this.rejectAllPending(
+      this.failChild(
+        child,
         new Error(`codex app-server exited unexpectedly (code=${code}, signal=${signal})`),
       );
-      if (!this.shuttingDown) {
-        this.handlers.onExit(code, signal);
-      }
     });
 
     try {
@@ -329,7 +327,6 @@ export class CodexAppServerClient {
         },
       });
       if (this.shuttingDown || this.proc !== child) {
-        await this.terminateChild(child);
         throw new Error("codex app-server client shut down during initialization");
       }
       this.notify("initialized", {});
@@ -337,10 +334,24 @@ export class CodexAppServerClient {
     } catch (err) {
       if (this.proc === child) {
         this.proc = null;
+        await this.terminateChild(child);
       }
-      await this.terminateChild(child);
       throw err;
     }
+  }
+
+  /** Disconnect once so a late exit from an old child cannot reject the replacement's RPCs. */
+  private failChild(child: ChildProcessWithoutNullStreams, error: Error): void {
+    if (this.proc !== child) return;
+
+    this.proc = null;
+    this.log("error", error.message);
+    this.rejectAllPending(error);
+    const { exitCode, signalCode } = child;
+    if (child.pid && exitCode === null && signalCode === null) {
+      void this.terminateChild(child);
+    }
+    this.handlers.onExit(exitCode, signalCode);
   }
 
   private async terminateChild(child: ChildProcessWithoutNullStreams): Promise<void> {
@@ -383,6 +394,7 @@ export class CodexAppServerClient {
     });
   }
 
+  /** Track an outbound request until its response, timeout, or transport failure. */
   private request(method: string, params: Record<string, unknown>): Promise<unknown> {
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
@@ -401,9 +413,12 @@ export class CodexAppServerClient {
         // Codex app-server omits `"jsonrpc": "2.0"` on the wire.
         this.sendRaw({ id, method, params });
       } catch (err) {
-        clearTimeout(timer);
-        this.pending.delete(id);
-        reject(err instanceof Error ? err : new Error(String(err)));
+        const pending = this.pending.get(id);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.pending.delete(id);
+          pending.reject(err instanceof Error ? err : new Error(String(err)));
+        }
       }
     });
   }
@@ -412,11 +427,21 @@ export class CodexAppServerClient {
     this.sendRaw({ method, params });
   }
 
+  /** Write one JSONL frame and invalidate the connection if the pipe has closed. */
   private sendRaw(payload: Record<string, unknown>): void {
-    if (!this.proc || !this.proc.stdin.writable) {
-      throw new Error("codex app-server stdin is not writable");
+    const child = this.proc;
+    if (!child) throw new Error("codex app-server is not running");
+    const frame = `${JSON.stringify(payload)}\n`;
+    try {
+      if (!child.stdin.writable) throw new Error("codex app-server stdin is not writable");
+      child.stdin.write(frame);
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      this.failChild(child, error);
+      // Replies run inside the stdout event handler. A failed reply has no caller
+      // to catch an exception, and failChild already notified the thread store.
+      if ("method" in payload) throw error;
     }
-    this.proc.stdin.write(`${JSON.stringify(payload)}\n`);
   }
 
   private handleLine(line: string): void {
