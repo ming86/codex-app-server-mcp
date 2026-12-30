@@ -16,15 +16,32 @@ The default sandbox is `workspace-write`. Workspace profiles can narrow it to `r
 
 ## Prerequisites
 
-- Node.js 22+
+- Node.js 22+ with npm and npx
+- Git
 - `codex` CLI (`0.173.0+`) installed and logged in (`codex login`)
 
-## Build
+The MCP client needs `npx`, `git`, and `codex` on its `PATH`. Set `CODEX_BIN` if Codex is installed elsewhere. For this private repository, make sure Git can read [ming86/codex-app-server-mcp](https://github.com/ming86/codex-app-server-mcp) without an interactive login in the client's environment.
 
-```bash
-npm install
-npm run build
+## Register in Antigravity CLI
+
+`npx` fetches the bridge from GitHub, builds it on installation, and starts it over stdio. Add this entry to `~/.gemini/config/mcp_config.json` for global use or `<workspace>/.agents/mcp_config.json` for one workspace.
+
+```json
+{
+  "mcpServers": {
+    "codex-subagent": {
+      "command": "npx",
+      "args": ["-y", "--allow-git=root", "github:ming86/codex-app-server-mcp"]
+    }
+  }
+}
 ```
+
+The `--allow-git=root` flag lets npm 12 fetch the bridge from Git while keeping Git dependencies disabled for nested packages. Open a new `agy` session and run `/mcp` to verify that all four tools are available.
+
+## Local development
+
+In a local checkout, run `npm ci` to install dependencies and build `dist/` through the `prepare` hook. Run `npm start` to launch that build. After editing TypeScript, run `npm run build` once or `npm run dev` to rebuild on changes.
 
 ## Tools
 
@@ -36,26 +53,6 @@ npm run build
 | `codex_stop` | `turn/interrupt` / `thread/archive` | Interrupt an active turn (`archive=false`, default) or archive and close the thread (`archive=true`). |
 
 If a `codex_send` steering request times out, check `codex_read` before sending the instruction again. The turn may already have received it. The bridge retries as a new turn only when Codex explicitly rejects the steer because the active turn has ended and the bridge has observed that turn settle.
-
-## Register in Antigravity CLI
-
-Add to `~/.gemini/config/mcp_config.json` (global) or `<workspace>/.agents/mcp_config.json` (workspace-scoped):
-
-```json
-{
-  "mcpServers": {
-    "codex-subagent": {
-      "command": "/opt/homebrew/bin/node",
-      "args": ["/Users/ming/GitRepos/github-ming86/codex-app-server-mcp/dist/index.js"],
-      "env": {
-        "CODEX_BIN": "/opt/homebrew/bin/codex"
-      }
-    }
-  }
-}
-```
-
-Then open a new `agy` session and verify with `/mcp`.
 
 ## Environment Variables
 
