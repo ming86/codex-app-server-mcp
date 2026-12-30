@@ -20,14 +20,23 @@ The default sandbox is `workspace-write`. Workspace profiles can narrow it to `r
 - Git
 - `codex` CLI (`0.173.0+`) installed and logged in (`codex login`)
 
-The MCP client needs `npx`, `git`, and `codex` on its `PATH`. Set `CODEX_BIN` if Codex is installed elsewhere. For this private repository, make sure Git can read [ming86/codex-app-server-mcp](https://github.com/ming86/codex-app-server-mcp) without an interactive login in the client's environment.
+The MCP client needs access to `npx`, `node`, `git`, and `codex`. Set `CODEX_BIN` if Codex is outside the server's `PATH`. For this private repository, make sure Git can read [ming86/codex-app-server-mcp](https://github.com/ming86/codex-app-server-mcp) without an interactive login in the client's environment.
 
 ## Register in Antigravity CLI
 
-Run this command to add or update the server globally.
+Run this command to add or update the server globally. When updating, `agy mcp add` replaces the entry's environment variables. Repeat `--env` before `codex-subagent` for each value you want to keep, such as `CODEX_BIN`.
 
 ```sh
 agy mcp add codex-subagent -- npx -y --allow-git=root github:ming86/codex-app-server-mcp
+```
+
+**macOS with Homebrew.** If Antigravity reports that `npx` is missing even though it works in your terminal, Antigravity may have a different `PATH`. For Homebrew installed under `/opt/homebrew`, use this command instead. The absolute path lets Antigravity launch `npx`. The server's `PATH` lets `/usr/bin/env` find `node` and makes `git` and `codex` available.
+
+```sh
+agy mcp add \
+  --env "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+  codex-subagent -- \
+  /opt/homebrew/bin/npx -y --allow-git=root github:ming86/codex-app-server-mcp
 ```
 
 Run `agy mcp list` to confirm registration. Open a new `agy` session and run `/mcp` to verify that all four tools are available.
@@ -45,6 +54,18 @@ For manual setup, add this entry to `~/.gemini/config/mcp_config.json` for globa
       "command": "npx",
       "args": ["-y", "--allow-git=root", "github:ming86/codex-app-server-mcp"]
     }
+  }
+}
+```
+
+For the Homebrew setup above, use the following object as the value of `codex-subagent`. Keep any other environment variables you need in `env`.
+
+```json
+{
+  "command": "/opt/homebrew/bin/npx",
+  "args": ["-y", "--allow-git=root", "github:ming86/codex-app-server-mcp"],
+  "env": {
+    "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
   }
 }
 ```
