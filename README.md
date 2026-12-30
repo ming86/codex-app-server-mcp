@@ -1,6 +1,6 @@
 # codex-app-server-mcp
 
-Minimal, single-direction stdio MCP bridge that wraps OpenAI `codex app-server` as persistent, steerable Codex subagents for Antigravity CLI (or any MCP client).
+Minimal, single-direction stdio MCP bridge that wraps OpenAI `codex app-server` as persistent, steerable Codex subagents for Antigravity CLI, Claude Code, or any MCP client.
 
 - **4-tool surface** modeled after GitHub Copilot CLI (`codex_spawn`, `codex_read`, `codex_send`, `codex_stop`).
 - **Agent and model discovery.** Call `codex_read` without a thread ID to list custom agents and models. Choose a `reasoning_effort` from the model's `supportedReasoningEfforts`. The bridge passes nonempty effort labels through to Codex for validation.
@@ -69,6 +69,26 @@ For the Homebrew setup above, use the following object as the value of `codex-su
   }
 }
 ```
+
+## Register in Claude Code
+
+Use `--scope user` to make the bridge available across all your Claude Code projects.
+
+```sh
+claude mcp add --scope user --transport stdio codex-subagent -- npx -y --allow-git=root github:ming86/codex-app-server-mcp
+```
+
+**macOS with Homebrew.** If Claude Code's `PATH` omits `/opt/homebrew/bin`, use this command instead. The absolute path starts `npx`, and the server's `PATH` lets it find `node`, `git`, and `codex`.
+
+```sh
+claude mcp add \
+  --scope user \
+  --env "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+  --transport stdio codex-subagent -- \
+  /opt/homebrew/bin/npx -y --allow-git=root github:ming86/codex-app-server-mcp
+```
+
+Run `claude mcp get codex-subagent` to check the connection. Open a new Claude Code session and run `/mcp` to verify that all four tools are available. To test the bridge, ask Claude to call `codex_read` without a `thread_id` to list custom agents and models.
 
 ## Local development
 
