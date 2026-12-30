@@ -24,7 +24,19 @@ The MCP client needs `npx`, `git`, and `codex` on its `PATH`. Set `CODEX_BIN` if
 
 ## Register in Antigravity CLI
 
-`npx` fetches the bridge from GitHub, builds it on installation, and starts it over stdio. Add this entry to `~/.gemini/config/mcp_config.json` for global use or `<workspace>/.agents/mcp_config.json` for one workspace.
+Run this command to add or update the server globally.
+
+```sh
+agy mcp add codex-subagent -- npx -y --allow-git=root github:ming86/codex-app-server-mcp
+```
+
+Run `agy mcp list` to confirm registration. Open a new `agy` session and run `/mcp` to verify that all four tools are available.
+
+When Antigravity starts the server, `npx` fetches the bridge from GitHub, builds it on installation, and runs it over stdio. The `--allow-git=root` flag lets npm 12 fetch the bridge from Git while keeping Git dependencies disabled for nested packages.
+
+### Manual JSON alternative
+
+For manual setup, add this entry to `~/.gemini/config/mcp_config.json` for global use or `<workspace>/.agents/mcp_config.json` for one workspace.
 
 ```json
 {
@@ -36,8 +48,6 @@ The MCP client needs `npx`, `git`, and `codex` on its `PATH`. Set `CODEX_BIN` if
   }
 }
 ```
-
-The `--allow-git=root` flag lets npm 12 fetch the bridge from Git while keeping Git dependencies disabled for nested packages. Open a new `agy` session and run `/mcp` to verify that all four tools are available.
 
 ## Local development
 
